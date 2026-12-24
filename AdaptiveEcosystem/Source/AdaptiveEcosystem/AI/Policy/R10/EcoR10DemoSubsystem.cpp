@@ -71,7 +71,7 @@ namespace EcoR10DemoImpl
 		TEXT("R10 데모를 콘솔 값(eco.R10Demo 1)으로 켰을 때 이 맵들(패키지 경로 또는 짧은 이름, 쉼표)에서만 Play 때 켬. 비면 모든 맵. 명령줄·Play 중 직접 친 값은 거르지 않음."),
 		ECVF_Default);
 	static TAutoConsoleVariable<FString> CVarEnv(TEXT("eco.R10Demo.Env"), TEXT(""),
-		TEXT("R10 데모 환경 바꾸기 (시험용, 값이 바뀔 때 한 번): normal · drought(가뭄: 먹이 × 0.2) · winter(겨울: 눈 · 먹이 × 0.35) · hunters(사냥꾼 × 3 — -EcoR10EnvDemo 로 시작했을 때만) · deforest(덤불 · 나무 그늘 · 은신처 0) · plenty(풍년: 먹이 × 3) · peace(사냥꾼 사라짐)."),
+		TEXT("R10 데모 환경 바꾸기 (시험용, 값이 바뀔 때 한 번): normal · drought(가뭄: 먹이 × 0.2) · winter(겨울: 눈 · 먹이 × 0.35) · hunters(사냥꾼 × 3 — -EcoR10EnvDemo 로 시작했을 때만) · deforest(덤불 · 나무 그늘 · 은신처 0) · plenty(풍년: 먹이 × 3) · peace(사냥꾼 사라짐) · catastrophe(대재앙: 눈 · 먹이 × 0.2 · 숨을 곳 0 · 사냥꾼 × 3 — -EcoR10EnvDemo 로 시작했을 때만) · flood(대홍수: 큰비 · 땅 40 % 잠김 — 낮은 칸부터, 같은 높이면 물가부터) · dryup(강 · 호수 마름: 폭염 · 수면이 깊이 60 번째 백분위만큼 내려감) · quake(지진: 땅 ± 8 m · 바위 벽 3 줄) · storm(폭풍우: 큰비 · 안개 시야 × 0.35 · 물 불어남 · 물살 × 3). 지형 · 날씨 환경은 논리 격자만 바뀜 (언리얼 지형 · 물 표면 모습은 그대로)."),
 		ECVF_Default);
 	static TAutoConsoleVariable<int32> CVarHide(TEXT("eco.R10Demo.HideOthers"), 1,
 		TEXT("R10 데모 동안 맵의 다른 동물 표현 액터를 보이지 않게 (그쪽 시뮬레이션은 그대로)."), ECVF_Default);
@@ -128,13 +128,302 @@ namespace EcoR10DemoImpl
 		if (Env == TEXT("deforest")) return TEXT("숲이 사라짐 (숨을 곳 없음)");
 		if (Env == TEXT("plenty")) return TEXT("풍년 (먹이 3 배)");
 		if (Env == TEXT("peace")) return TEXT("사냥꾼 사라짐");
+		if (Env == TEXT("catastrophe")) return TEXT("대재앙 (눈 · 먹이 20 % · 숨을 곳 없음 · 사냥꾼 3 배)");
+		if (Env == TEXT("flood")) return TEXT("대홍수 (큰비 · 땅 40 % 잠김)");
+		if (Env == TEXT("dryup")) return TEXT("강 · 호수 마름 (폭염 · 깊은 웅덩이만 남음)");
+		if (Env == TEXT("quake")) return TEXT("지진 (땅 ± 8 m · 바위 벽 3 줄)");
+		if (Env == TEXT("storm")) return TEXT("폭풍우 (큰비 · 짙은 안개 · 물 불어남)");
 		return TEXT("평소");
 	}
 
 	bool IsEnvName(const FString& Env)
 	{
 		return Env == TEXT("normal") || Env == TEXT("drought") || Env == TEXT("winter") || Env == TEXT("hunters") || Env == TEXT("deforest")
-			|| Env == TEXT("plenty") || Env == TEXT("peace");
+			|| Env == TEXT("plenty") || Env == TEXT("peace") || Env == TEXT("catastrophe") || Env == TEXT("flood") || Env == TEXT("dryup")
+			|| Env == TEXT("quake") || Env == TEXT("storm");
+	}
+
+	// ---- 지형 · 날씨 환경 (herbivore_rl/r10/envs.py _flood · _dryup · _quake · _storm 과 같은 규칙). 먹이 층 번호는 mapgen FOOD_KINDS 차례
+	//      grass 0 · forbs 1 · browse 2 · wet_meadow 3 · roots 4 · insects 5 · aquatic 6 · drift 7, 층 k 의 칸 c = k × 칸 수 + c.
+
+	/** numpy.percentile (기본 linear) */
+	double Percentile(std::vector<double> V, double Q)
+	{
+		if (V.empty())
+		{
+			return 0.0;
+		}
+		std::sort(V.begin(), V.end());
+		const double Pos = Q / 100.0 * static_cast<double>(V.size() - 1);
+		const size_t Lo = static_cast<size_t>(FMath::FloorToInt(Pos));
+		const size_t Hi = FMath::Min(Lo + 1, V.size() - 1);
+		return V[Lo] + (V[Hi] - V[Lo]) * (Pos - static_cast<double>(Lo));
+	}
+
+	void ZeroFood(EcoR10::FWorld& Wd, int32 Kind, size_t C, size_t NCells)
+	{
+		const size_t K = static_cast<size_t>(Kind) * NCells + C;
+		Wd.GCap[K] = Wd.GRegen[K] = Wd.GDry[K] = 0.0f;
+		Wd.GFood[K] = 0.0;
+	}
+
+	/** 대홍수 (envs.py _flood): 땅 칸 40 % 가 잠김 — 낮은 칸부터(1 cm 단위), 같은 높이면 물가에 가까운 칸부터(4 이웃 걸음), 그다음 칸 번호.
+	 *  수면 = 마지막으로 잠긴 칸 높이 + 0.3 m, 그보다 낮은 물도 그 수면까지. 잠긴 칸의 땅 먹이 · 가림 · 은신처 0, 물먹이 얇게.
+	 *  (언리얼 섬의 논리 땅은 거의 평평해서 — 높이 0.00 m 가 96 % — 같은 높이의 순서가 물가 거리로 정해진다) */
+	int32 Flood(EcoR10::FWorld& Wd)
+	{
+		const int32 W = Wd.Mw, H = Wd.Mh;
+		const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+		std::vector<int32> Dist(N, MAX_int32);
+		std::vector<size_t> Front;
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (Wd.GWSys[c])
+			{
+				Dist[c] = 0;
+				Front.push_back(c);
+			}
+		}
+		for (size_t q = 0; q < Front.size(); ++q)
+		{
+			const size_t c = Front[q];
+			const int32 X = static_cast<int32>(c % static_cast<size_t>(W)), Y = static_cast<int32>(c / static_cast<size_t>(W));
+			const int32 Nx[4] = {X - 1, X + 1, X, X}, Ny[4] = {Y, Y, Y - 1, Y + 1};
+			for (int32 j = 0; j < 4; ++j)
+			{
+				if (Nx[j] < 0 || Ny[j] < 0 || Nx[j] >= W || Ny[j] >= H)
+				{
+					continue;
+				}
+				const size_t Nc = static_cast<size_t>(Ny[j]) * W + Nx[j];
+				if (Dist[Nc] == MAX_int32)
+				{
+					Dist[Nc] = Dist[c] + 1;
+					Front.push_back(Nc);
+				}
+			}
+		}
+		std::vector<size_t> Land;
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (!Wd.GWSys[c])
+			{
+				Land.push_back(c);
+			}
+		}
+		std::sort(Land.begin(), Land.end(), [&Wd, &Dist](size_t A, size_t B)
+		{
+			const int64 Za = FMath::RoundToInt64(Wd.GZ[A] * 100.0), Zb = FMath::RoundToInt64(Wd.GZ[B] * 100.0);
+			return Za != Zb ? Za < Zb : Dist[A] != Dist[B] ? Dist[A] < Dist[B] : A < B;
+		});
+		const size_t Take = static_cast<size_t>(0.4 * static_cast<double>(Land.size()));
+		if (Take == 0)
+		{
+			return 0;
+		}
+		const double Lvl = Wd.GZ[Land[Take - 1]] + 0.3;
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (Wd.GWSys[c])
+			{
+				Wd.GSurf0[c] = FMath::Max(Wd.GSurf0[c], Lvl);
+			}
+		}
+		for (size_t i = 0; i < Take; ++i)
+		{
+			const size_t c = Land[i];
+			Wd.GWSys[c] = 1;
+			Wd.GSurf0[c] = Lvl;
+			Wd.GBed[c] = Wd.GZ[c];
+			Wd.GCover[c] = 0.0;
+			Wd.GShelter[c] = 0;
+			Wd.GCurX[c] = Wd.GCurY[c] = 0.0;
+			for (int32 k = 0; k <= 4; ++k)
+			{
+				ZeroFood(Wd, k, c, N);
+			}
+			const size_t A = 6 * N + c;   // aquatic: mapgen AQUATIC_FLOOR 0.3 × 용량 0.8 · 재생 0.002 (언리얼 맵은 풍부함 1)
+			Wd.GCap[A] = FMath::Max(Wd.GCap[A], 0.3f * 0.8f);
+			Wd.GRegen[A] = FMath::Max(Wd.GRegen[A], 0.002f);
+			Wd.GFood[A] = FMath::Max(Wd.GFood[A], 0.5 * static_cast<double>(Wd.GCap[A]));
+		}
+		return static_cast<int32>(Take);
+	}
+
+	/** 강 · 호수 마름: 수면이 물 칸 깊이의 60 번째 백분위만큼 내려감 — 0.05 m 이하로 남으면 마른 땅(물먹이 0). 젖은 풀밭 × 0.2 · 수위 출렁임 × 0.25 */
+	int32 Dryup(EcoR10::FWorld& Wd)
+	{
+		const size_t N = static_cast<size_t>(Wd.Mw) * static_cast<size_t>(Wd.Mh);
+		for (size_t c = 0; c < N; ++c)
+		{
+			const size_t K = 3 * N + c;
+			Wd.GCap[K] *= 0.2f;
+			Wd.GRegen[K] *= 0.2f;
+			Wd.GDry[K] *= 0.2f;
+			Wd.GFood[K] *= 0.2;
+		}
+		std::vector<double> Depth;
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (Wd.GWSys[c])
+			{
+				Depth.push_back(Wd.GSurf0[c] - Wd.GBed[c]);
+			}
+		}
+		if (Depth.empty())
+		{
+			return 0;
+		}
+		const double Drop = Percentile(Depth, 60.0);
+		int32 Gone = 0;
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (!Wd.GWSys[c])
+			{
+				continue;
+			}
+			Wd.GSurf0[c] -= Drop;
+			if (Wd.GSurf0[c] - Wd.GBed[c] > 0.05)
+			{
+				continue;
+			}
+			++Gone;
+			Wd.GWSys[c] = 0;
+			Wd.GSurf0[c] = Wd.GZ[c] - 1.0;
+			Wd.GCurX[c] = Wd.GCurY[c] = 0.0;
+			ZeroFood(Wd, 6, c, N);
+			ZeroFood(Wd, 7, c, N);
+		}
+		Wd.Water.AmpM *= 0.25;
+		return Gone;
+	}
+
+	/** mapgen.noise 꼴: 거친 격자 [-1, 1] 를 쌍선형으로 늘려 여러 겹 (난수는 언리얼 FRandomStream — 파이썬과 값은 다르고 꼴만 같음) */
+	std::vector<double> ValueNoise(FRandomStream& Rs, int32 H, int32 W, int32 Octaves, double BaseCells)
+	{
+		std::vector<double> Out(static_cast<size_t>(H) * W, 0.0);
+		double Amp = 1.0, Tot = 0.0;
+		for (int32 o = 0; o < Octaves; ++o)
+		{
+			const double Cells = BaseCells / static_cast<double>(1 << o);
+			const int32 Gh = FMath::Max(2, FMath::CeilToInt(H / Cells) + 1);
+			const int32 Gw = FMath::Max(2, FMath::CeilToInt(W / Cells) + 1);
+			std::vector<double> G(static_cast<size_t>(Gh) * Gw);
+			for (double& V : G)
+			{
+				V = Rs.FRandRange(-1.0f, 1.0f);
+			}
+			for (int32 y = 0; y < H; ++y)
+			{
+				const double Ys = H > 1 ? y * static_cast<double>(Gh - 1) / (H - 1) : 0.0;
+				const int32 Y0 = FMath::FloorToInt(Ys);
+				const int32 Y1 = FMath::Min(Y0 + 1, Gh - 1);
+				const double Fy = Ys - Y0;
+				for (int32 x = 0; x < W; ++x)
+				{
+					const double Xs = W > 1 ? x * static_cast<double>(Gw - 1) / (W - 1) : 0.0;
+					const int32 X0 = FMath::FloorToInt(Xs);
+					const int32 X1 = FMath::Min(X0 + 1, Gw - 1);
+					const double Fx = Xs - X0;
+					const double A = G[static_cast<size_t>(Y0) * Gw + X0] * (1 - Fx) + G[static_cast<size_t>(Y0) * Gw + X1] * Fx;
+					const double B = G[static_cast<size_t>(Y1) * Gw + X0] * (1 - Fx) + G[static_cast<size_t>(Y1) * Gw + X1] * Fx;
+					Out[static_cast<size_t>(y) * W + x] += Amp * (A * (1 - Fy) + B * Fy);
+				}
+			}
+			Tot += Amp;
+			Amp *= 0.5;
+		}
+		for (double& V : Out)
+		{
+			V /= Tot;
+		}
+		return Out;
+	}
+
+	/** 지진: 땅 칸이 ± 8 m(노이즈 바탕 15 m) 솟고 꺼짐 + 가장자리에서 가장자리로 바위 벽 3 줄(반폭 1 m, 줄마다 틈 2 곳 반폭 3 m) — 막힘 · 가림 1 · 먹이 0 */
+	int32 Quake(EcoR10::FWorld& Wd, int32 Seed)
+	{
+		const int32 H = Wd.Mh, W = Wd.Mw;
+		const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+		const double Cm = Wd.CellM;
+		FRandomStream Rs(Seed * 7919 + 0x5210E0A);
+		const std::vector<double> Heave = ValueNoise(Rs, H, W, 3, 15.0 / Cm);
+		for (size_t c = 0; c < N; ++c)
+		{
+			if (!Wd.GWSys[c])
+			{
+				Wd.GZ[c] += 8.0 * Heave[c];
+			}
+		}
+		const double Wm = W * Cm, Hm = H * Cm;
+		auto EdgePoint = [&Rs, Wm, Hm](int32& Side) -> FVector2D
+		{
+			Side = Rs.RandRange(0, 3);
+			const double U = Rs.FRandRange(0.1f, 0.9f);
+			return Side == 0 ? FVector2D(U * Wm, 0.0) : Side == 1 ? FVector2D(U * Wm, Hm) : Side == 2 ? FVector2D(0.0, U * Hm) : FVector2D(Wm, U * Hm);
+		};
+		int32 WallCells = 0;
+		for (int32 l = 0; l < 3; ++l)
+		{
+			int32 S0 = 0, S1 = 0;
+			const FVector2D P0 = EdgePoint(S0);
+			FVector2D P1 = EdgePoint(S1);
+			while (S1 == S0)
+			{
+				P1 = EdgePoint(S1);
+			}
+			const FVector2D D = P1 - P0;
+			const double Ln2 = FMath::Max(D.SizeSquared(), 1e-9);
+			const double Ln = FMath::Sqrt(Ln2);
+			const double G0 = Rs.FRandRange(0.15f, 0.85f), G1 = Rs.FRandRange(0.15f, 0.85f);
+			for (int32 y = 0; y < H; ++y)
+			{
+				for (int32 x = 0; x < W; ++x)
+				{
+					const size_t c = static_cast<size_t>(y) * W + x;
+					if (Wd.GWSys[c] || Wd.GBlock[c])
+					{
+						continue;
+					}
+					const FVector2D Pc((x + 0.5) * Cm, (y + 0.5) * Cm);
+					const double T = FMath::Clamp(FVector2D::DotProduct(Pc - P0, D) / Ln2, 0.0, 1.0);
+					if (FVector2D::Distance(Pc, P0 + T * D) > 1.0 || FMath::Abs(T - G0) * Ln <= 3.0 || FMath::Abs(T - G1) * Ln <= 3.0)
+					{
+						continue;
+					}
+					++WallCells;
+					Wd.GBlock[c] = 1;
+					Wd.GCover[c] = 1.0;
+					Wd.GShelter[c] = 0;
+					for (int32 k = 0; k < EcoR10::kNumFoods; ++k)
+					{
+						ZeroFood(Wd, k, c, N);
+					}
+				}
+			}
+		}
+		return WallCells;
+	}
+
+	/** 폭풍우: 비 수위 오름 ≥ 0.8 m · 물살 × 3 (물이 있을 때) + 비 올 때 시야 × 0.35 (평소 0.9) */
+	void Storm(EcoR10::FWorld& Wd)
+	{
+		const size_t N = static_cast<size_t>(Wd.Mw) * static_cast<size_t>(Wd.Mh);
+		bool bWater = false;
+		for (size_t c = 0; c < N && !bWater; ++c)
+		{
+			bWater = Wd.GWSys[c] != 0;
+		}
+		if (bWater)
+		{
+			Wd.Water.RainRiseM = FMath::Max(Wd.Water.RainRiseM, 0.8);
+			for (size_t c = 0; c < N; ++c)
+			{
+				Wd.GCurX[c] *= 3.0;
+				Wd.GCurY[c] *= 3.0;
+			}
+		}
+		Wd.Rules.RainSight = 0.35;
 	}
 
 	const TCHAR* ActionName(int32 A)
@@ -281,6 +570,13 @@ struct FEcoR10DemoState
 	std::vector<double> BaseCover;                     // 처음 덤불 · 그늘 층 (숲이 사라짐을 걷을 때)
 	std::vector<uint8_t> BaseShelter, BaseCanopy;
 	double BaseCoverSum = 0.0, CoverRatio = 1.0;
+	std::vector<double> BaseGZ, BaseBed, BaseSurf0, BaseCurX, BaseCurY;   // 처음 지형 (홍수 · 마름 · 지진 · 폭풍우를 걷을 때)
+	std::vector<uint8_t> BaseWSys, BaseBlock;
+	EcoR10::FWaterCycle BaseWater;
+	double BaseRainSight = 0.9;
+	int32 BaseWaterCells = 0, BaseBlockCells = 0;
+	double WaterRatio = 1.0;                           // 감지기: 물 칸 수 / 처음
+	int32 ExtraBlock = 0;                              // 감지기: 처음보다 늘어난 막힘 칸
 
 	// 집계 (종별)
 	TArray<int32> Births, Bites, DeathBy[4];   // 원인 1 물림 · 2 굶음 · 3 물·숨 · 0 그 밖 (코어 Cause 번호 — EcoR10Core.h)
@@ -1296,6 +1592,23 @@ bool UEcoR10DemoSubsystem::ScanAndBuild(FString& OutError, bool bLastTry)
 		S.BaseCoverSum += C;
 	}
 	S.CoverRatio = 1.0;
+	S.BaseGZ = S.World.GZ;
+	S.BaseBed = S.World.GBed;
+	S.BaseSurf0 = S.World.GSurf0;
+	S.BaseCurX = S.World.GCurX;
+	S.BaseCurY = S.World.GCurY;
+	S.BaseWSys = S.World.GWSys;
+	S.BaseBlock = S.World.GBlock;
+	S.BaseWater = S.World.Water;
+	S.BaseRainSight = S.World.Rules.RainSight;
+	S.BaseWaterCells = S.BaseBlockCells = 0;
+	for (size_t c = 0; c < S.BaseWSys.size(); ++c)
+	{
+		S.BaseWaterCells += S.BaseWSys[c] ? 1 : 0;
+		S.BaseBlockCells += S.BaseBlock[c] ? 1 : 0;
+	}
+	S.WaterRatio = 1.0;
+	S.ExtraBlock = 0;
 	S.BaseRain = S.World.Rain;
 	S.BaseSnow = S.World.Snow;
 	S.BaseTemp = S.World.Temp;
@@ -1625,21 +1938,21 @@ void UEcoR10DemoSubsystem::ApplyEnv(const FString& InName, const TCHAR* Why)
 	const FString Name = InName.TrimStartAndEnd().ToLower();
 	if (!EcoR10DemoImpl::IsEnvName(Name))
 	{
-		UE_LOG(LogEcoR10Demo, Warning, TEXT("[EcoR10Demo] 모르는 환경 '%s' (normal · drought · winter · hunters · deforest · plenty · peace)"), *Name);
+		UE_LOG(LogEcoR10Demo, Warning, TEXT("[EcoR10Demo] 모르는 환경 '%s' (normal · drought · winter · hunters · deforest · plenty · peace · catastrophe · flood · dryup · quake · storm)"), *Name);
 		return;
 	}
 	if (Name == S.EnvNow)
 	{
 		return;
 	}
-	if (Name == TEXT("hunters") && !S.bEnvDemo)
+	if ((Name == TEXT("hunters") || Name == TEXT("catastrophe")) && !S.bEnvDemo)
 	{
 		UE_LOG(LogEcoR10Demo, Warning, TEXT("[EcoR10Demo] 사냥꾼 늘리기는 -EcoR10EnvDemo 로 시작해야 함 (사냥꾼 칸을 미리 잡아 둠) — 그대로 둠"));
 		return;
 	}
 	EcoR10::FWorld& Wd = S.World;
 	LogSummary(*FString::Printf(TEXT("환경 바뀜 직전 (%s → %s)"), *S.EnvNow, *Name));
-	const float K = Name == TEXT("drought") ? 0.2f : Name == TEXT("winter") ? 0.35f : Name == TEXT("plenty") ? 3.0f : 1.0f;
+	const float K = (Name == TEXT("drought") || Name == TEXT("catastrophe")) ? 0.2f : Name == TEXT("winter") ? 0.35f : Name == TEXT("plenty") ? 3.0f : 1.0f;
 	for (size_t i = 0; i < Wd.GCap.size() && i < S.BaseCap.size(); ++i)
 	{
 		Wd.GCap[i] = S.BaseCap[i] * K;
@@ -1648,7 +1961,7 @@ void UEcoR10DemoSubsystem::ApplyEnv(const FString& InName, const TCHAR* Why)
 		Wd.GFood[i] = FMath::Min(Wd.GFood[i], static_cast<double>(Wd.GCap[i]));
 	}
 	// 숲이 사라짐: 덤불 · 나무 그늘(가림) · 은신처 · 나무 지붕(새 뜨고 앉기) 층을 0 으로, 다른 환경이면 처음대로 (envs.py NO_COVER)
-	const bool bNoCover = Name == TEXT("deforest");
+	const bool bNoCover = Name == TEXT("deforest") || Name == TEXT("catastrophe");
 	if (Wd.GCover.size() == S.BaseCover.size() && Wd.GShelter.size() == S.BaseShelter.size() && Wd.GCanopy.size() == S.BaseCanopy.size())
 	{
 		for (size_t i = 0; i < Wd.GCover.size(); ++i)
@@ -1664,15 +1977,60 @@ void UEcoR10DemoSubsystem::ApplyEnv(const FString& InName, const TCHAR* Why)
 			Wd.GCanopy[i] = bNoCover ? 0 : S.BaseCanopy[i];
 		}
 	}
-	if (Name == TEXT("winter"))
+	// 지형 · 물 · 시야 배수는 처음대로 돌린 뒤 그 환경만 바꿈 (envs.py TERRAIN_ENVS)
+	if (Wd.GZ.size() == S.BaseGZ.size() && Wd.GWSys.size() == S.BaseWSys.size())
+	{
+		Wd.GZ = S.BaseGZ;
+		Wd.GBed = S.BaseBed;
+		Wd.GSurf0 = S.BaseSurf0;
+		Wd.GCurX = S.BaseCurX;
+		Wd.GCurY = S.BaseCurY;
+		Wd.GWSys = S.BaseWSys;
+		Wd.GBlock = S.BaseBlock;
+		Wd.Water = S.BaseWater;
+		Wd.Rules.RainSight = S.BaseRainSight;
+	}
+	FString Terrain;
+	if (Name == TEXT("flood"))
+	{
+		Terrain = FString::Printf(TEXT(" · 잠긴 칸 %d"), EcoR10DemoImpl::Flood(Wd));
+	}
+	else if (Name == TEXT("dryup"))
+	{
+		Terrain = FString::Printf(TEXT(" · 마른 물 칸 %d / %d"), EcoR10DemoImpl::Dryup(Wd), S.BaseWaterCells);
+	}
+	else if (Name == TEXT("quake"))
+	{
+		Terrain = FString::Printf(TEXT(" · 바위 벽 칸 %d"), EcoR10DemoImpl::Quake(Wd, static_cast<int32>(S.Seed)));
+	}
+	else if (Name == TEXT("storm"))
+	{
+		EcoR10DemoImpl::Storm(Wd);
+		Terrain = TEXT(" · 시야 × 0.35 · 물 불어남 · 물살 × 3");
+	}
+	Wd.LayersChanged();
+	// 날씨 (envs.py WEATHER: 비 · 눈 · 기온)
+	if (Name == TEXT("winter") || Name == TEXT("catastrophe"))
 	{
 		Wd.SetWeather(0.0, 1.0, 0.05);
+	}
+	else if (Name == TEXT("flood"))
+	{
+		Wd.SetWeather(1.0, 0.0, 0.5);
+	}
+	else if (Name == TEXT("dryup"))
+	{
+		Wd.SetWeather(0.0, 0.0, 1.0);
+	}
+	else if (Name == TEXT("storm"))
+	{
+		Wd.SetWeather(1.0, 0.0, 0.3);
 	}
 	else
 	{
 		Wd.SetWeather(S.BaseRain, S.BaseSnow, S.BaseTemp);
 	}
-	const int32 Mult = Name == TEXT("hunters") ? 3 : Name == TEXT("peace") ? 0 : 1;
+	const int32 Mult =(Name == TEXT("hunters") || Name == TEXT("catastrophe")) ? 3 : Name == TEXT("peace") ? 0 : 1;
 	int32 Added = 0, Removed = 0;
 	for (size_t k = 0; k < S.Species.size() && k < S.BaseCapOf.size(); ++k)
 	{
@@ -1720,8 +2078,9 @@ void UEcoR10DemoSubsystem::ApplyEnv(const FString& InName, const TCHAR* Why)
 	}
 	S.EnvNow = Name;
 	S.EnvChangedAtS = S.Decisions * EcoR10DemoImpl::kDecisionS;
-	UE_LOG(LogEcoR10Demo, Log, TEXT("[EcoR10Demo] 환경 바뀜 (%s): %s — 먹이 × %.2f · 눈 %s · 숨을 곳 %s · 사냥꾼 상한 × %d (새로 %d 마리 · 걷음 %d 마리) · 시뮬 %.0f 초"), Why,
-		   EcoR10DemoImpl::EnvKo(Name), K, Wd.Snow > 0.5 ? TEXT("옴") : TEXT("없음"), bNoCover ? TEXT("없앰") : TEXT("그대로"), Mult, Added, Removed, S.EnvChangedAtS);
+	UE_LOG(LogEcoR10Demo, Log, TEXT("[EcoR10Demo] 환경 바뀜 (%s): %s — 먹이 × %.2f · 눈 %s · 비 %.1f · 숨을 곳 %s · 사냥꾼 상한 × %d (새로 %d 마리 · 걷음 %d 마리)%s · 시뮬 %.0f 초"), Why,
+		   EcoR10DemoImpl::EnvKo(Name), K, Wd.Snow > 0.5 ? TEXT("옴") : TEXT("없음"), Wd.Rain, bNoCover ? TEXT("없앰") : TEXT("그대로"), Mult, Added, Removed, *Terrain,
+		   S.EnvChangedAtS);
 }
 
 void UEcoR10DemoSubsystem::SenseEnv()
@@ -1755,9 +2114,25 @@ void UEcoR10DemoSubsystem::SenseEnv()
 		CoverSum += C;
 	}
 	S.CoverRatio = S.BaseCoverSum > 0.0 ? CoverSum / S.BaseCoverSum : 1.0;
-	// 판정 차례: 숨을 곳 → 먹이(적음 · 많음) → 사냥꾼(많음 · 없음). 평소에도 사냥꾼은 죽고 되살아나 비가 출렁이므로 문턱은 넉넉히
-	const FString Label = S.CoverRatio < 0.2 ? FString(TEXT("deforest"))
-		: S.FoodRatio < 0.5 ? FString(Wd.Snow > 0.5 ? TEXT("winter") : TEXT("drought"))
+	int32 WaterCells = 0, BlockCells = 0;
+	for (size_t c = 0; c < Wd.GWSys.size(); ++c)
+	{
+		WaterCells += Wd.GWSys[c] ? 1 : 0;
+		BlockCells += Wd.GBlock[c] ? 1 : 0;
+	}
+	S.WaterRatio = S.BaseWaterCells > 0 ? static_cast<double>(WaterCells) / S.BaseWaterCells : (WaterCells > 0 ? 99.0 : 1.0);
+	S.ExtraBlock = BlockCells - S.BaseBlockCells;
+	const int32 NCell = FMath::Max(static_cast<int32>(Wd.GWSys.size()), 1);
+	// 판정 차례: 숨을 곳 + 먹이 둘 다 사라짐(대재앙 — 다른 환경 하나로는 안 생김) → 숨을 곳 → 물 넓이(홍수 · 마름) → 막힘(지진) → 큰비와 안개(폭풍우)
+	// → 먹이(적음 · 많음) → 사냥꾼(많음 · 없음). 물 칸 · 막힘 칸은 평소에 안 바뀌고(수위 출렁임은 물 칸 수를 바꾸지 않음), 홍수는 땅 먹이가 줄어도 먹이보다 먼저 본다.
+	// 평소에도 사냥꾼은 죽고 되살아나 비가 출렁이므로 문턱은 넉넉히. 대재앙은 사냥꾼이 굶어 줄어도 흔들리지 않게 숨을 곳 · 먹이만 본다
+	const FString Label = (S.CoverRatio < 0.2 && S.FoodRatio < 0.5) ? FString(TEXT("catastrophe"))
+		: S.CoverRatio < 0.2 ? FString(TEXT("deforest"))
+		: (WaterCells - S.BaseWaterCells > NCell / 20) ? FString(TEXT("flood"))
+		: (S.BaseWaterCells > 0 && S.WaterRatio < 0.6) ? FString(TEXT("dryup"))
+		: (S.ExtraBlock > NCell / 100) ? FString(TEXT("quake"))
+		: (Wd.Rain > 0.5 && Wd.Rules.RainSight < 0.5) ? FString(TEXT("storm"))
+		: S.FoodRatio < 0.5 ?FString(Wd.Snow > 0.5 ? TEXT("winter") : TEXT("drought"))
 		: S.FoodRatio > 2.0 ? FString(TEXT("plenty"))
 		: S.HunterRatio > 1.6 ? FString(TEXT("hunters"))
 		: S.HunterRatio < 0.1 ? FString(TEXT("peace")) : FString(TEXT("normal"));

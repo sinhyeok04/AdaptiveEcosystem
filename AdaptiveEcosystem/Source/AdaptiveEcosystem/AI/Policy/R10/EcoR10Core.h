@@ -1085,6 +1085,8 @@ public:
     int64_t StepCount() const { return T; }
     double WaterLevel() const { return Level; }
     void SetWeather(double InRain, double InSnow, double InTemp) { Rain = InRain; Snow = InSnow; Temp = InTemp; }
+    /** 밖에서 먹이 · 지형 층(GCap · GWSys 등)을 바꾼 뒤 부른다 (언리얼 데모 환경 바뀜): 용량이 새로 생긴 칸도 재생 목록에 다시 넣는다 */
+    void LayersChanged() { bRegrowSparse = false; bFoodDirty = true; }
     const FSpecies& P(int I) const { return Species[static_cast<size_t>(Sp[static_cast<size_t>(I)])]; }
 
     /** senses.abs_height — 절대 높이 m (나는 몸 = 땅 + 높이, 헤엄 몸 = z, 땅 몸 = 땅) */
